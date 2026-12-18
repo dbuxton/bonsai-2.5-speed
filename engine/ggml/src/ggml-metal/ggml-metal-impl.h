@@ -1001,6 +1001,7 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
+    int32_t  n_trav; // tree walk (src[6]): entries per row of the [3, n_trav] walk table; 0 for a chain
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {

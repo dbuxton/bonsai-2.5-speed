@@ -3979,9 +3979,14 @@ private:
                 (void) llama_get_logits_ith(todo[0]->ctx_tgt, todo[0]->i_batch - off);          // lazy output reorder, once
                 (void) llama_get_sampled_token_ith(todo[0]->ctx_tgt, todo[0]->i_batch - off);
                 scoped_timer timer(t_sampl, n_sampl);
-                std::for_each(std::execution::par, todo.begin(), todo.end(), [&](server_slot * s) {
+                const auto sample_one = [&](server_slot * s) {
                     s->pre_id = common_sampler_sample_nosync(s->smpl.get(), s->ctx_tgt, s->i_batch - off);
-                });
+                };
+#if defined(__cpp_lib_execution)
+                std::for_each(std::execution::par, todo.begin(), todo.end(), sample_one);
+#else
+                std::for_each(todo.begin(), todo.end(), sample_one);   // Apple libc++ has no parallel algorithms
+#endif
             }
         }
 

@@ -1935,7 +1935,10 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     uint64_t nb_out = 0;
     int n_fuse = 1;
 
-    if (use_fusion) {
+    // a tree walk (src[6], see llama-tree.h) writes its state, if any, behind the attention scores: never fused
+    const ggml_tensor * trav = op->src[6];
+
+    if (use_fusion && !trav) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
 
@@ -1993,6 +1996,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
         /*.nb_out =*/ nb_out,
+        /*.n_trav =*/ trav ? (int32_t) (ggml_nelements(trav)/3) : 0,
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2004,7 +2008,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
-    ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
+    if (trav) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(trav),     ida++); // the walk
+    } else {
+        ggml_metal_encoder_set_buffer(enc, bid_out,                            ida++); // state_out
+    }
 
     const int nsg = pipeline.nsg;
 

@@ -151,6 +151,138 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
 
+// tree walk (llama-tree.h): the tokens are the nodes of a tree of guesses, visited depth-first in the order trav[0 .. n) gives;
+// every node is computed from its parent's state, i.e. as if its root-to-node path were decoded alone as a chain.
+//   trav[j]        the node to compute (-1: stop)
+//   trav[n + j]    level to restore the state from before the node (-1: its parent was computed just before)
+//   trav[2n + j]   level to save the state at after the node (-1: none)
+// K == 1 writes the state after the last visited node behind the attention scores (the commit); K < 0 writes no state.
+// Same arithmetic, in the same order, as the chain kernel above (scalar gates only).
+#define GDN_TREE_MAX_LEVELS 16
+
+template<short NSG>
+kernel void kernel_gated_delta_net_tree_impl(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device const int  * trav,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]])  {
+#define S_v FC_gated_delta_net_ne20
+#define K   FC_gated_delta_net_K
+
+    const uint tx = tpitg.x;
+    const uint ty = tpitg.y;
+
+    const uint i21 = tgpig.y; // H (head)
+    const uint i20 = tgpig.x*NSG + ty; // row within S_v
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+
+    const float scale = 1.0f / sqrt((float)S_v);
+
+    device const float * s_ptr = (device const float *) (s) + i21*S_v*S_v + i20*S_v;
+
+    float ls[NSG];
+    float stk[GDN_TREE_MAX_LEVELS][NSG];
+
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        const short is = tx*NSG + j;
+        ls[j] = s_ptr[is];
+    }
+
+    device float * dst_attn = (device float *) (dst) + i21*S_v + i20;
+
+    device const float * q_base = (device const float *) (q + i01*args.nb01);
+    device const float * k_base = (device const float *) (k + i11*args.nb11);
+    device const float * v_base = (device const float *) (v + i21*args.nb21);
+
+    device const float * b_base = (device const float *) (b) + i21;
+    device const float * g_base = (device const float *) (g) + i21;
+
+    const int n = args.n_trav;
+
+    for (int j = 0; j < n; j++) {
+        const int t = trav[j];
+        if (t < 0) {
+            break;
+        }
+        const int rl = trav[n + j];
+        const int sl = trav[2*n + j];
+
+        if (rl >= 0) {
+            FOR_UNROLL (short jj = 0; jj < NSG; jj++) {
+                ls[jj] = stk[rl][jj];
+            }
+        }
+
+        device const float * q_ptr = q_base + t*args.ns02;
+        device const float * k_ptr = k_base + t*args.ns12;
+        device const float * v_ptr = v_base + t*args.ns22;
+
+        const float g_exp = exp(g_base[t*args.ne21]);
+
+        float s_k = 0.0f;
+
+        FOR_UNROLL (short jj = 0; jj < NSG; jj++) {
+            const short is = tx*NSG + jj;
+            ls[jj] *= g_exp;
+
+            s_k += ls[jj]*k_ptr[is];
+        }
+
+        s_k = simd_sum(s_k);
+
+        const float d = (v_ptr[i20] - s_k)*b_base[t*args.ne21];
+
+        float y = 0.0f;
+
+        FOR_UNROLL (short jj = 0; jj < NSG; jj++) {
+            const short is = tx*NSG + jj;
+            ls[jj] += k_ptr[is]*d;
+
+            y += ls[jj]*q_ptr[is];
+        }
+
+        y = simd_sum(y);
+
+        if (tx == 0) {
+            dst_attn[t*args.ne21*S_v] = y*scale;
+        }
+
+        if (sl >= 0) {
+            FOR_UNROLL (short jj = 0; jj < NSG; jj++) {
+                stk[sl][jj] = ls[jj];
+            }
+        }
+    }
+
+    if (K == 1) {
+        const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+        device float * dst_state = (device float *) (dst) + attn_size + i21*S_v*S_v + i20*S_v;
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            const short is = tx*NSG + j;
+            dst_state[is] = ls[j];
+        }
+    }
+
+#undef S_v
+#undef K
+}
+
+typedef decltype(kernel_gated_delta_net_tree_impl<4>) kernel_gated_delta_net_tree_t;
+
+template [[host_name("kernel_gated_delta_net_tree_f32_1")]] kernel kernel_gated_delta_net_tree_t kernel_gated_delta_net_tree_impl<1>;
+template [[host_name("kernel_gated_delta_net_tree_f32_2")]] kernel kernel_gated_delta_net_tree_t kernel_gated_delta_net_tree_impl<2>;
+template [[host_name("kernel_gated_delta_net_tree_f32_4")]] kernel kernel_gated_delta_net_tree_t kernel_gated_delta_net_tree_impl<4>;
+
 #else
 // a simplified version of the above
 // no performance improvement, so keep the above version for now
